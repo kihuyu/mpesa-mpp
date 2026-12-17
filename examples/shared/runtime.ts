@@ -9,6 +9,7 @@ import { createServer } from 'node:http'
 import { pathToFileURL } from 'node:url'
 import { NodeListener } from 'mppx/server'
 import { Mppx, Store, mpesa, type MpesaServerConfig } from '../../src/server/index.js'
+import { keys, type SubscriptionRecord } from '../../src/server/State.js'
 import { createSimulator, type SimulatorOptions } from './simulator.js'
 
 export type App = (req: Request) => Promise<Response>
@@ -103,3 +104,12 @@ export function isMain(metaUrl: string) {
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * Demo/test helper: moves a subscription to the last hour of its paid period, as if the
+ * period had passed, so the next Ratiba collection counts as a renewal.
+ */
+export async function fastForwardToRenewal(rt: { store: { get: (k: string) => Promise<unknown>; put: (k: string, v: any) => Promise<void> } }, ref: string) {
+  const rec = (await rt.store.get(keys.sub(ref))) as SubscriptionRecord
+  await rt.store.put(keys.sub(ref), { ...rec, paidThrough: Date.now() + 60 * 60_000 })
+}

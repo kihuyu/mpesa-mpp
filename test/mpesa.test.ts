@@ -56,7 +56,7 @@ describe('charge (STK Push)', () => {
     // The STK Push used the challenge's amount and the normalized phone.
     assert.equal(h.state.stkPushes[0].Amount, '10')
     assert.equal(h.state.stkPushes[0].PartyA, '254712345678')
-    assert.equal(h.state.stkPushes[0].CallBackURL, `${ORIGIN}/mpesa/callback/stk/${TOKEN}`)
+    assert.equal(h.state.stkPushes[0].CallBackURL, `${ORIGIN}/mpp/callback/stk/${TOKEN}`)
   })
 
   it('rejects a replayed credential', async () => {
@@ -109,7 +109,7 @@ describe('charge (STK Push)', () => {
     const first = await h.appFetch(`${ORIGIN}/premium`)
     const challenge = Challenge.fromResponse(first)
     const forged = { ...challenge, request: { ...challenge.request, amount: '1' } }
-    const res = await h.appFetch(`${ORIGIN}/mpesa/initiate`, {
+    const res = await h.appFetch(`${ORIGIN}/mpp/initiate`, {
       method: 'POST',
       body: JSON.stringify({ challenge: Challenge.serialize(forged as any), phone: '0712345678' }),
     })
@@ -123,11 +123,11 @@ describe('charge (STK Push)', () => {
     const challenge = Challenge.fromResponse(await h.appFetch(`${ORIGIN}/premium`))
     const body = JSON.stringify({ challenge: Challenge.serialize(challenge), phone: '0712345678' })
     const [a, b] = await Promise.all([
-      h.appFetch(`${ORIGIN}/mpesa/initiate`, { method: 'POST', body }),
-      h.appFetch(`${ORIGIN}/mpesa/initiate`, { method: 'POST', body }),
+      h.appFetch(`${ORIGIN}/mpp/initiate`, { method: 'POST', body }),
+      h.appFetch(`${ORIGIN}/mpp/initiate`, { method: 'POST', body }),
     ])
     for (const r of [a, b]) assert.ok([200, 409].includes(r.status), `unexpected status ${r.status}`)
-    const again = await h.appFetch(`${ORIGIN}/mpesa/initiate`, { method: 'POST', body })
+    const again = await h.appFetch(`${ORIGIN}/mpp/initiate`, { method: 'POST', body })
     assert.equal(again.status, 200)
     assert.equal(h.state.stkPushes.length, 1)
   })
@@ -173,7 +173,7 @@ describe('subscription (Ratiba)', () => {
 
     // Ratiba collects the next instalment; it arrives on the Paybill's C2B confirmation URL.
     const c2b = (transId: string) =>
-      h.appFetch(`${ORIGIN}/mpesa/callback/c2b/${TOKEN}`, {
+      h.appFetch(`${ORIGIN}/mpp/callback/c2b/${TOKEN}`, {
         method: 'POST',
         body: JSON.stringify({ TransactionType: 'Pay Bill', TransID: transId, TransAmount: '500.00', BusinessShortCode: '174379', BillRefNumber: ref }),
       })

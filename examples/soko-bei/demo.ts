@@ -4,7 +4,7 @@
  * Runs the API, assistant and a pretend Safaricom together, and narrates.
  */
 import { randomBytes } from 'node:crypto'
-import { inProcess } from '../shared/runtime.js'
+import { fastForwardToRenewal, inProcess } from '../shared/runtime.js'
 import { runSokoAgent } from './agent.js'
 import { PLAN, PORT, createRuntimeForSoko, createSokoBei } from './server.js'
 
@@ -31,7 +31,8 @@ line()
 if (rt.simulator && first.subscriptionId) {
   line('── Next Monday: Ratiba renews the plan by itself ──')
   const status = async () =>
-    ((await (await fetch(`${apiUrl}/mpesa/status?id=${first.subscriptionId}`)).json()) as { paidThrough?: string }).paidThrough
+    ((await (await fetch(`${apiUrl}/mpp/status?id=${first.subscriptionId}`)).json()) as { paidThrough?: string }).paidThrough
+  await fastForwardToRenewal(rt, first.subscriptionId) // demo only: pretend a week has passed
   line(`   Paid up to: ${await status()}`)
   await rt.simulator.collectRenewal(rt.m.urls.c2bConfirmation, first.subscriptionId, PLAN.amount, rt.shortcode)
   line(`   Paid up to: ${await status()}  (one more week)`)

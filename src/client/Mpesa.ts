@@ -33,28 +33,56 @@ async function pay(
 ): Promise<string> {
   const fetchFn = parameters.fetch ?? globalThis.fetch.bind(globalThis)
   const phone = typeof parameters.phone === 'function' ? await parameters.phone(challenge) : parameters.phone
-
-  const res = await fetchFn(details.initiateUrl, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ challenge: Challenge.serialize(challenge), phone }),
-  })
-  const started = (await res.json().catch(() => ({}))) as { id?: string; message?: string; error?: string }
-  if (!res.ok || !started.id)
-    throw new Error(`M-Pesa initiate failed: ${started.error ?? res.status}${started.message ? ` (${started.message})` : ''}`)
-
-  parameters.onPrompt?.({ message: started.message ?? 'Approve the M-Pesa prompt on your phone', challenge, id: started.id })
-
   const deadline = Date.now() + (parameters.timeoutMs ?? defaultTimeout)
   const interval = parameters.pollIntervalMs ?? 2000
-  const url = new URL(details.statusUrl)
-  url.searchParams.set('id', started.id)
 
+  // Initiate. Re-sending the same Challenge is safe: the server sends at most one prompt per Challenge.
+  let started: { id?: string; message?: string; error?: string; retryAfter?: number } = {}
+  let networkErrors = 0
+  for (;;) {
+    let res: Response
+    try {
+      res = await fetchFn(details.initiateUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ challenge: Challenge.serialize(challenge), phone }),
+      })
+    } catch (error) {
+      if (++networkErrors > 2 || Date.now() >= deadline) throw error
+      await sleep(Math.min(interval, 1000))
+      continue
+    }
+    started = (await res.json().catch(() => ({}))) as typeof started
+    if (res.ok && started.id) break
+    if (res.status === 409 && started.error === 'in_progress' && Date.now() < deadline) {
+      // Another request for this Challenge is talking to Safaricom right now.
+      await sleep(Math.min((started.retryAfter ?? 1) * 1000, Math.max(deadline - Date.now(), 0)))
+      continue
+    }
+    if (started.error === 'outcome_unknown')
+      // Safaricom did not confirm whether a prompt was sent. Retrying could prompt twice, so stop here;
+      // a later request gets a fresh Challenge. A payment made on a lost prompt is kept by the server.
+      throw new Error(
+        'M-Pesa did not confirm the payment request. If a prompt appeared on the phone and was approved, ' +
+          'contact the merchant with the M-Pesa message; otherwise try again shortly.',
+      )
+    throw new Error(`M-Pesa initiate failed: ${started.error ?? res.status}${started.message ? ` (${started.message})` : ''}`)
+  }
+  const id = started.id!
+
+  parameters.onPrompt?.({ message: started.message ?? 'Approve the M-Pesa prompt on your phone', challenge, id })
+
+  const url = new URL(details.statusUrl)
+  url.searchParams.set('id', id)
   while (Date.now() < deadline) {
     await sleep(interval)
-    const s = await fetchFn(url)
-    const body = (await s.json().catch(() => ({}))) as StatusBody
-    if (body.status === doneStatus) return started.id
+    let body: StatusBody
+    try {
+      body = (await (await fetchFn(url)).json().catch(() => ({}))) as StatusBody
+    } catch {
+      continue // a dropped poll is not a failed payment
+    }
+    if (body.status === doneStatus) return id
     if (body.status === 'failed') throw new Error(`M-Pesa payment failed: ${body.reason ?? 'unknown reason'}`)
   }
   throw new Error('Timed out waiting for M-Pesa approval')

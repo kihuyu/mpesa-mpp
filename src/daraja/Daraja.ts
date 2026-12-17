@@ -19,6 +19,8 @@ export type DarajaConfig = {
   baseUrl?: string
   /** Inject a fetch implementation (tests). */
   fetch?: typeof globalThis.fetch
+  /** Abort a Daraja request after this long. @default 15000 */
+  timeoutMs?: number
 }
 
 const BASE_URLS: Record<Environment, string> = {
@@ -35,6 +37,12 @@ export class DarajaError extends Error {
   ) {
     super(message)
   }
+}
+
+/** 254712345678 → 25471***678, for logs. */
+export function maskPhone(phone: string): string {
+  const d = String(phone).replace(/[^\d]/g, '')
+  return d.length < 8 ? '***' : `${d.slice(0, 5)}***${d.slice(-3)}`
 }
 
 /** Normalizes 07xx / 01xx / +254 / 254 numbers to the 2547XXXXXXXX form Daraja expects. */
@@ -124,17 +132,30 @@ export class Daraja {
   readonly baseUrl: string
   private readonly fetchFn: typeof globalThis.fetch
   private token?: { value: string; expiresAt: number }
+  /** Shared in-flight token request, so concurrent callers make one OAuth call. */
+  private tokenInFlight?: Promise<string>
 
   constructor(readonly config: DarajaConfig) {
     this.baseUrl = config.baseUrl ?? BASE_URLS[config.environment]
     this.fetchFn = config.fetch ?? globalThis.fetch.bind(globalThis)
   }
 
+  private request(url: string, init: RequestInit = {}) {
+    return this.fetchFn(url, { ...init, signal: AbortSignal.timeout(this.config.timeoutMs ?? 15_000) })
+  }
+
   /** OAuth client-credentials token, cached until shortly before expiry. */
   async accessToken(): Promise<string> {
     if (this.token && this.token.expiresAt > Date.now()) return this.token.value
+    this.tokenInFlight ??= this.fetchToken().finally(() => {
+      this.tokenInFlight = undefined
+    })
+    return this.tokenInFlight
+  }
+
+  private async fetchToken(): Promise<string> {
     const basic = Buffer.from(`${this.config.consumerKey}:${this.config.consumerSecret}`).toString('base64')
-    const res = await this.fetchFn(`${this.baseUrl}/oauth/v1/generate?grant_type=client_credentials`, {
+    const res = await this.request(`${this.baseUrl}/oauth/v1/generate?grant_type=client_credentials`, {
       headers: { Authorization: `Basic ${basic}` },
     })
     const body = (await res.json().catch(() => undefined)) as
@@ -150,17 +171,31 @@ export class Daraja {
     return Buffer.from(`${this.config.shortcode}${this.config.passkey}${timestamp}`).toString('base64')
   }
 
-  private async post<T>(path: string, body: unknown): Promise<T> {
+  private async post<T>(path: string, body: unknown, retried = false): Promise<T> {
     const token = await this.accessToken()
-    const res = await this.fetchFn(`${this.baseUrl}${path}`, {
+    const res = await this.request(`${this.baseUrl}${path}`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     })
-    const json = (await res.json().catch(() => undefined)) as T | undefined
-    if (!res.ok || json === undefined) throw new DarajaError(`Daraja ${path} failed (${res.status})`, res.status, json)
+    // A 401 means the request was refused before processing, so one retry with a fresh token is safe.
+    if (res.status === 401 && !retried) {
+      if (this.token?.value === token) this.token = undefined
+      return this.post<T>(path, body, true)
+    }
+    // Rate limits (429) and gateway errors may not be JSON at all.
+    const text = await res.text().catch(() => '')
+    let json: T | undefined
+    try {
+      json = text ? (JSON.parse(text) as T) : undefined
+    } catch {
+      json = undefined
+    }
+    if (!res.ok || json === undefined)
+      throw new DarajaError(`Daraja ${path} failed (${res.status})`, res.status, json ?? text.slice(0, 500))
     return json
   }
+
 
   /** Lipa na M-Pesa Online: prompts the customer to approve with their PIN. */
   async stkPush(p: StkPushParameters): Promise<StkPushResult> {
