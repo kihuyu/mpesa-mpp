@@ -52,7 +52,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "mppx": "^0.23.5",
+    "mppx": "^0.13.5",
     "tsx": "^4.0.0",
     "typescript": "^5.6.0"
   },
