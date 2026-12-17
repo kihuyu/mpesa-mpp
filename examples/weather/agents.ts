@@ -5,7 +5,7 @@
  *              One forecast is enough, so it pays KES 5 once (STK Push).
  *  - fleet:    a haulage dispatcher checks every town on the Mombasa–Nairobi–Kisumu
  *              route each morning. That's many forecasts a day, so it takes the
- *              KES 20/day plan (Ratiba) and never prompts again.
+ *              KES 100/week plan (Ratiba) and never prompts again.
  *
  * Run against a running server:
  *   npm run example:weather:agent -- planting
@@ -39,7 +39,7 @@ function paidClient(o: AgentOptions, who: string, callsPerDay: number) {
       ...mpesa({
         phone: o.phone,
         maxChargeAmount: 10,
-        maxSubscriptionAmount: 50,
+        maxSubscriptionAmount: 150,
         pollIntervalMs: o.pollIntervalMs ?? 1000,
         fetch: baseFetch,
         onPrompt: () => say(`🤖 ${who}, please approve the M-Pesa prompt on your phone.`),

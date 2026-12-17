@@ -5,6 +5,7 @@ import { runSokoAgent } from '../examples/soko-bei/agent.js'
 import { PLAN, createRuntimeForSoko, createSokoBei } from '../examples/soko-bei/server.js'
 import { runFleetAgent, runPlantingAgent } from '../examples/weather/agents.js'
 import { createMvua, createRuntimeForMvua } from '../examples/weather/server.js'
+import { fastForwardToRenewal } from '../examples/shared/runtime.js'
 
 process.env.WEATHER_SOURCE = 'simulated'
 
@@ -47,7 +48,14 @@ describe('example: Soko Bei', () => {
     assert.equal(b.lines.filter((l) => l.includes('approve')).length, 0, 'no prompt while the plan is active')
 
     const status = async () =>
-      Date.parse(((await (await fetch(`http://localhost:3001/mpesa/status?id=${first.subscriptionId}`)).json()) as any).paidThrough)
+      Date.parse(((await (await fetch(`http://localhost:3001/mpp/status?id=${first.subscriptionId}`)).json()) as any).paidThrough)
+    // A collection right after signup pays for the current week: no extra week.
+    const paid = await status()
+    await rt.simulator!.collectRenewal(rt.m.urls.c2bConfirmation, first.subscriptionId!, PLAN.amount, rt.shortcode)
+    assert.equal(await status(), paid)
+
+    // Fast-forward to renewal day: the next collection adds exactly one week.
+    await fastForwardToRenewal(rt, first.subscriptionId!)
     const before = await status()
     await rt.simulator!.collectRenewal(rt.m.urls.c2bConfirmation, first.subscriptionId!, PLAN.amount, rt.shortcode)
     assert.equal((await status()) - before, 7 * 86_400_000)
@@ -70,7 +78,7 @@ describe('example: Mvua weather', () => {
     assert.ok(r.lines.some((l) => /Plant on|Hold off/.test(l)))
   })
 
-  it('fleet agent takes the daily plan and is not prompted again', async () => {
+  it('fleet agent takes the weekly plan and is not prompted again', async () => {
     const rt = createRuntimeForMvua(quiet)
     const fetch = inProcess(createMvua(rt))
     const opts = { apiUrl: 'http://localhost:3002', phone: '0733444555', agentToken: 't2', fetch, pollIntervalMs: 10 }

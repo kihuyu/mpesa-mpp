@@ -2,7 +2,7 @@
  * Mvua — a (fictional) weather API for Kenyan towns, paid with M-Pesa.
  *
  *   GET /                              free: places and prices
- *   GET /forecast?place=Kisumu&days=7  paid: KES 5 per forecast, or KES 20/day (Ratiba daily plan)
+ *   GET /forecast?place=Kisumu&days=7  paid: KES 5 per forecast, or KES 100/week (Ratiba weekly plan)
  *
  * Forecasts come from Open-Meteo (free, no key) when the server can reach it,
  * otherwise from a built-in simulated forecast. The response says which.
@@ -28,7 +28,8 @@ export const PLACES: Record<string, { lat: number; lon: number }> = {
 }
 
 export const PER_FORECAST = '5'
-export const DAILY_PLAN = { amount: '20', periodCount: '1', periodUnit: 'day' } as const
+// Weekly, not daily: Ratiba adds a KSh 5 fee to every collection, which would be 25% of a KES 20 daily plan.
+export const PLAN = { amount: '100', periodCount: '1', periodUnit: 'week' } as const
 
 export type ForecastDay = { date: string; minC: number; maxC: number; rainMm: number; rainChancePct: number }
 export type Forecast = { place: string; days: ForecastDay[]; source: 'open-meteo' | 'simulated' }
@@ -100,10 +101,10 @@ export function createMvua(rt: ReturnType<typeof createRuntime>): App {
         places: Object.keys(PLACES),
         pricing: {
           forecast: `KES ${PER_FORECAST} per forecast (M-Pesa STK Push)`,
-          plan: `KES ${DAILY_PLAN.amount} per day, unlimited forecasts (M-Pesa Ratiba daily standing order)`,
+          plan: `KES ${PLAN.amount} per week, unlimited forecasts (M-Pesa Ratiba weekly standing order; Safaricom adds KSh 5 per collection)`,
         },
         paidEndpoint: '/forecast?place=Kisumu&days=7',
-        identity: 'Send a stable secret in x-agent-token so a daily plan is recognised on later calls.',
+        identity: 'Send a stable secret in x-agent-token so a weekly plan is recognised on later calls.',
       })
     }
 
@@ -115,7 +116,7 @@ export function createMvua(rt: ReturnType<typeof createRuntime>): App {
       const expires = new Date(Date.now() + 10 * 60_000)
       const result = await rt.mppx.compose(
         ['mpesa/charge', { amount: PER_FORECAST, description: `Forecast ${place}`, expires }],
-        ['mpesa/subscription', { ...DAILY_PLAN, description: 'Mvua daily', expires }],
+        ['mpesa/subscription', { ...PLAN, description: 'Mvua weekly', expires }],
       )(req)
       if (result.status === 402) return result.challenge
       return result.withReceipt(Response.json(await getForecast(place, days)))

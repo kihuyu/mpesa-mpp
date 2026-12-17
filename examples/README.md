@@ -8,14 +8,14 @@ shows the phone prompts in your terminal and approves them. Add Daraja sandbox k
 | Example | What's sold | Per call | Plan | Shows |
 | --- | --- | --- | --- | --- |
 | [Soko Bei](./soko-bei) | Crop market prices | KES 10 | KES 150/week | Weekly Ratiba plan, reuse with no prompt, automatic renewal |
-| [Mvua](./weather) | Weather forecasts | KES 5 | KES 20/day | The agent picks per-call or the plan depending on how much it will use |
+| [Mvua](./weather) | Weather forecasts | KES 5 | KES 100/week | The agent picks per-call or the plan depending on how much it will use |
 
 ## Run the demos (one command each)
 
 ```bash
 npm install
 npm run example:soko       # Wanjiku's assistant finds the best market for 40 bags of maize
-npm run example:weather    # a farmer pays once; a haulage dispatcher takes the daily plan
+npm run example:weather    # a farmer pays once; a haulage dispatcher takes the weekly plan
 ```
 
 ## Run server and agent separately
@@ -62,8 +62,8 @@ examples/
 │   ├── agent.ts       # compares 5 markets net of transport, recommends one
 │   └── demo.ts        # Monday → Wednesday → Ratiba renewal, narrated
 └── weather/
-    ├── server.ts      # GET /forecast — compose(charge, subscription daily); Open-Meteo data
-    ├── agents.ts      # planting advice (pays once) and a route check (daily plan)
+    ├── server.ts      # GET /forecast — compose(charge, subscription weekly); Open-Meteo data
+    ├── agents.ts      # planting advice (pays once) and a route check (weekly plan)
     └── demo.ts
 ```
 

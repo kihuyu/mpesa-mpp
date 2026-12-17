@@ -1,6 +1,6 @@
 {
   "name": "mpesa-mpp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "M-Pesa payment method for the Machine Payments Protocol (MPP): STK Push charges and Ratiba subscriptions",
   "type": "module",
   "sideEffects": false,
@@ -25,6 +25,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
     "example:server": "tsx --env-file-if-exists=.env examples/server.ts",
@@ -47,11 +48,11 @@
     "agentic-payments"
   ],
   "peerDependencies": {
-    "mppx": ">=0.13.0"
+    "mppx": ">=0.22.4"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "mppx": "^0.13.4",
+    "mppx": "^0.23.5",
     "tsx": "^4.0.0",
     "typescript": "^5.6.0"
   },

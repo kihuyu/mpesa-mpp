@@ -13,7 +13,7 @@
  *
  * Sandbox only: no real money moves.
  */
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { Daraja, DarajaError, normalizePhone } from '../src/daraja/Daraja.js'
 import { parseRatibaCallback, parseStkCallback } from '../src/daraja/Callbacks.js'
@@ -25,10 +25,10 @@ const PORT = Number(env.CALLBACK_PORT || 3010)
 const RAW_FILE = 'sandbox-callbacks.jsonl'
 const MASKED_FILE = 'sandbox-callbacks.masked.jsonl'
 
-const ok = (s: string) => console.log(`OK ${s}`)
-const bad = (s: string) => console.log(`BAD ${s}`)
+const ok = (s: string) => console.log(`  ✅ ${s}`)
+const bad = (s: string) => console.log(`  ❌ ${s}`)
 const info = (s: string) => console.log(`     ${s}`)
-const step = (s: string) => console.log(`\nSTEP ${s}`)
+const step = (s: string) => console.log(`\n▶ ${s}`)
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 // ---------------------------------------------------------------------------
@@ -38,8 +38,53 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 step('Checking .env')
 const missing = ['DARAJA_CONSUMER_KEY', 'DARAJA_CONSUMER_SECRET', 'DARAJA_SHORTCODE', 'DARAJA_PASSKEY', 'MPESA_PHONE'].filter((k) => !env[k])
 if (missing.length) {
-  bad(`Missing: ${missing.join(', ')}. Copy .env.example to .env and fill them in.`)
+  bad(`Missing: ${missing.join(', ')}.`)
+  diagnoseEnvFile(missing)
   process.exit(1)
+}
+
+/** Explains why variables are missing by looking at .env itself. Never prints values. */
+function diagnoseEnvFile(names: string[]) {
+  if (!existsSync('.env')) {
+    info(`There is no .env in ${process.cwd()}. Run the script from the mpesa-mpp folder, after: cp .env.example .env`)
+    return
+  }
+  const lines = readFileSync('.env', 'utf8').replace(/^﻿/, '').split(/\r?\n/)
+  const entries = lines
+    .map((raw, i) => ({ raw, line: i + 1, m: /^\s*(?:export\s+)?([^=#\s]+)\s*=\s*(.*)$/.exec(raw) }))
+    .filter((e) => e.m)
+    .map((e) => ({ line: e.line, name: e.m![1]!, value: e.m![2]!.trim(), raw: e.raw }))
+
+  for (const name of names) {
+    const exact = entries.filter((e) => e.name === name)
+    const last = exact.at(-1)
+    if (last && (last.value === '' || /^(["'])\1$/.test(last.value))) {
+      const filledEarlier = exact.slice(0, -1).find((e) => e.value !== '')
+      info(
+        filledEarlier
+          ? `${name}: set on line ${filledEarlier.line}, but line ${last.line} sets it again to empty, and the last one wins. Delete line ${last.line}.`
+          : `${name}: line ${last.line} is empty. Paste the value right after the = sign.`,
+      )
+      if (!filledEarlier && name.startsWith('DARAJA_CONSUMER')) info('   Find it at developer.safaricom.co.ke → My Apps → your app → Keys.')
+      continue
+    }
+    if (last) {
+      // Filled in .env but still missing: the shell already defines it (as empty),
+      // and Node never lets .env override an existing environment variable.
+      info(
+        `${name}: filled in on line ${last.line} of .env, but your terminal already has ${name} set to empty, which takes priority. ` +
+          `Run:  unset ${name}   (PowerShell: Remove-Item Env:${name}) and try again.`,
+      )
+      continue
+    }
+    // Not found under that name: look for likely typos or a value on the next line.
+    const stem = name.replace(/^DARAJA_/, '')
+    const similar = entries.filter((e) => e.name.toUpperCase().includes(stem) || stem.includes(e.name.toUpperCase().replace(/^DARAJA_/, '')))
+    if (similar.length) info(`${name}: not found, but .env has ${similar.map((s) => `${s.name} (line ${s.line})`).join(', ')}. Rename it to ${name}.`)
+    else info(`${name}: not in .env. Add a line:  ${name}=<value>`)
+  }
+  const orphan = lines.findIndex((l) => l.trim() !== '' && !l.trim().startsWith('#') && !l.includes('='))
+  if (orphan >= 0) info(`Line ${orphan + 1} has text but no "=" (a value pasted on its own line?). Put it on the line above, after the =.`)
 }
 let phone: string
 try {
@@ -143,7 +188,7 @@ try {
   checkoutRequestId = push.CheckoutRequestID
   ok(`Accepted: ${push.CustomerMessage ?? push.ResponseDescription}`)
   info(`CheckoutRequestID ${checkoutRequestId}`)
-  info('A prompt should appear on the phone. Enter your M-PESA PIN (sandbox: no money moves).')
+  info('📱 A prompt should appear on the phone. Enter your M-PESA PIN (sandbox: no money moves).')
 } catch (e) {
   results.stkPush = false
   bad(`STK Push failed: ${(e as Error).message}`)
@@ -220,7 +265,7 @@ if (!withRatiba) {
       callbackUrl: `${callbackBase}/cb/ratiba?ref=${ref}`,
     })
     ok(`Accepted: ${res.ResponseBody?.responseDescription ?? res.ResponseHeader?.responseDescription ?? JSON.stringify(res)}`)
-    info('Approve the standing order on the phone.')
+    info('📱 Approve the standing order on the phone.')
     appendFileSync(RAW_FILE, `${JSON.stringify({ at: new Date().toISOString(), path: 'ratiba-create-response', body: res })}\n`)
     if (publicUrl) {
       const cb = await waitForCallback('/cb/ratiba', 180_000)
@@ -252,7 +297,7 @@ finish()
 
 function finish(): never {
   console.log('\n── Summary ──')
-  for (const [k, v] of Object.entries(results)) console.log(`  ${v === true ? 'TRUE' : v === 'skipped' ? 'SKIPPED ' : 'CANCELLED'} ${k}`)
+  for (const [k, v] of Object.entries(results)) console.log(`  ${v === true ? '✅' : v === 'skipped' ? '⏭️ ' : '❌'} ${k}`)
   if (received.length) console.log(`\nRaw callbacks: ${RAW_FILE}\nShareable (phones masked): ${MASKED_FILE}`)
   server?.close()
   process.exit(Object.values(results).includes(false) ? 1 : 0)

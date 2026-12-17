@@ -1,0 +1,1624 @@
+==> package.json <==
+{
+  "name": "mpesa-mpp",
+  "version": "0.1.0",
+  "description": "M-Pesa payment method for the Machine Payments Protocol (MPP): STK Push charges and Ratiba subscriptions",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "files": [
+    "dist",
+    "src"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "default": "./dist/server/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "example:server": "tsx --env-file-if-exists=.env examples/server.ts",
+    "example:client": "tsx --env-file-if-exists=.env examples/client.ts",
+    "example:soko": "tsx examples/soko-bei/demo.ts",
+    "example:soko:server": "tsx --env-file-if-exists=.env examples/soko-bei/server.ts",
+    "example:soko:agent": "tsx --env-file-if-exists=.env examples/soko-bei/agent.ts",
+    "example:weather": "tsx examples/weather/demo.ts",
+    "example:weather:server": "tsx --env-file-if-exists=.env examples/weather/server.ts",
+    "example:weather:agent": "tsx --env-file-if-exists=.env examples/weather/agents.ts",
+    "sandbox:check": "tsx --env-file-if-exists=.env scripts/sandbox-check.ts"
+  },
+  "keywords": [
+    "mpp",
+    "machine-payments-protocol",
+    "mpesa",
+    "daraja",
+    "ratiba",
+    "http-402",
+    "agentic-payments"
+  ],
+  "peerDependencies": {
+    "mppx": ">=0.13.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "mppx": "^0.13.5",
+    "tsx": "^4.0.0",
+    "typescript": "^5.6.0"
+  },
+  "engines": {
+    "node": ">=22.9"
+  }
+}
+
+==> src/client/index.ts <==
+export { charge, subscription, mpesa, type MpesaClientParameters } from './Mpesa.js'
+export { Mppx } from 'mppx/client'
+
+==> src/client/Mpesa.ts <==
+import { Challenge, Credential, Method } from 'mppx'
+import * as Methods from '../Methods.js'
+
+export type MpesaClientParameters = {
+  /** M-Pesa number to prompt (07xx..., 2547..., +2547...). */
+  phone: string | ((challenge: Challenge.Challenge) => string | Promise<string>)
+  /**
+   * Called once Safaricom has sent the prompt, so the agent or app can tell the
+   * human to approve it on their phone.
+   */
+  onPrompt?: (info: { message: string; challenge: Challenge.Challenge; id: string }) => void
+  /** Refuse any single charge above this many KES. Strongly recommended for agents. */
+  maxChargeAmount?: number
+  /** Refuse subscriptions costing more than this many KES per billing period. */
+  maxSubscriptionAmount?: number
+  /** Poll interval for the status URL. @default 2000 */
+  pollIntervalMs?: number
+  /** Give up after this long. @default 120000 (charge), 300000 (subscription) */
+  timeoutMs?: number
+  fetch?: typeof globalThis.fetch
+}
+
+type StatusBody = { status?: string; reason?: string; error?: string }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+async function pay(
+  challenge: Challenge.Challenge,
+  details: { initiateUrl: string; statusUrl: string },
+  doneStatus: 'paid' | 'active',
+  parameters: MpesaClientParameters,
+  defaultTimeout: number,
+): Promise<string> {
+  const fetchFn = parameters.fetch ?? globalThis.fetch.bind(globalThis)
+  const phone = typeof parameters.phone === 'function' ? await parameters.phone(challenge) : parameters.phone
+
+  const res = await fetchFn(details.initiateUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ challenge: Challenge.serialize(challenge), phone }),
+  })
+  const started = (await res.json().catch(() => ({}))) as { id?: string; message?: string; error?: string }
+  if (!res.ok || !started.id)
+    throw new Error(`M-Pesa initiate failed: ${started.error ?? res.status}${started.message ? ` (${started.message})` : ''}`)
+
+  parameters.onPrompt?.({ message: started.message ?? 'Approve the M-Pesa prompt on your phone', challenge, id: started.id })
+
+  const deadline = Date.now() + (parameters.timeoutMs ?? defaultTimeout)
+  const interval = parameters.pollIntervalMs ?? 2000
+  const url = new URL(details.statusUrl)
+  url.searchParams.set('id', started.id)
+
+  while (Date.now() < deadline) {
+    await sleep(interval)
+    const s = await fetchFn(url)
+    const body = (await s.json().catch(() => ({}))) as StatusBody
+    if (body.status === doneStatus) return started.id
+    if (body.status === 'failed') throw new Error(`M-Pesa payment failed: ${body.reason ?? 'unknown reason'}`)
+  }
+  throw new Error('Timed out waiting for M-Pesa approval')
+}
+
+/** Client side of `mpesa` charge: STK Push, then poll until paid. */
+export function charge(parameters: MpesaClientParameters) {
+  return Method.toClient(Methods.charge, {
+    async createCredential({ challenge }) {
+      const amount = Number(challenge.request.amount)
+      if (parameters.maxChargeAmount !== undefined && amount > parameters.maxChargeAmount)
+        throw new Error(`Refusing M-Pesa charge of KES ${amount}: above maxChargeAmount (${parameters.maxChargeAmount})`)
+      const id = await pay(challenge, challenge.request.methodDetails, 'paid', parameters, 120_000)
+      return Credential.serialize(Credential.from({ challenge, payload: { checkoutRequestId: id } }))
+    },
+  })
+}
+
+/** Client side of `mpesa` subscription: Ratiba standing order, then poll until active. */
+export function subscription(parameters: MpesaClientParameters) {
+  return Method.toClient(Methods.subscription, {
+    async createCredential({ challenge }) {
+      const amount = Number(challenge.request.amount)
+      if (parameters.maxSubscriptionAmount !== undefined && amount > parameters.maxSubscriptionAmount)
+        throw new Error(
+          `Refusing M-Pesa subscription of KES ${amount} per ${challenge.request.periodCount} ${challenge.request.periodUnit}: ` +
+            `above maxSubscriptionAmount (${parameters.maxSubscriptionAmount})`,
+        )
+      const id = await pay(challenge, challenge.request.methodDetails, 'active', parameters, 300_000)
+      return Credential.serialize(Credential.from({ challenge, payload: { standingOrderRef: id } }))
+    },
+  })
+}
+
+/** Both intents with the same settings. */
+export function mpesa(parameters: MpesaClientParameters) {
+  return [charge(parameters), subscription(parameters)] as const
+}
+
+==> src/daraja/Callbacks.ts <==
+/**
+ * Parsers for the Daraja callbacks the `mpesa` method listens to.
+ *
+ * Daraja callbacks are not signed. The server routes only accept them on a
+ * secret URL path.
+ */
+
+export type StkCallback = {
+  checkoutRequestId: string
+  merchantRequestId: string
+  resultCode: number
+  resultDesc: string
+  amount?: string
+  mpesaReceiptNumber?: string
+  phone?: string
+  transactionDate?: string
+}
+
+/** Parses `{ Body: { stkCallback: { ... } } }`. */
+export function parseStkCallback(body: unknown): StkCallback {
+  const cb = (body as any)?.Body?.stkCallback
+  if (!cb?.CheckoutRequestID) throw new Error('Not an STK callback')
+  const items: Array<{ Name: string; Value?: unknown }> = cb.CallbackMetadata?.Item ?? []
+  const get = (name: string) => {
+    const v = items.find((i) => i.Name === name)?.Value
+    return v === undefined || v === null ? undefined : String(v)
+  }
+  return {
+    checkoutRequestId: String(cb.CheckoutRequestID),
+    merchantRequestId: String(cb.MerchantRequestID ?? ''),
+    resultCode: Number(cb.ResultCode),
+    resultDesc: String(cb.ResultDesc ?? ''),
+    amount: get('Amount'),
+    mpesaReceiptNumber: get('MpesaReceiptNumber'),
+    phone: get('PhoneNumber'),
+    transactionDate: get('TransactionDate'),
+  }
+}
+
+export type RatibaCallback = {
+  ok: boolean
+  responseCode: string
+  status?: string
+  transactionId?: string
+  responseRefId?: string
+  description?: string
+}
+
+/** Parses the Ratiba standing-order result callback. */
+export function parseRatibaCallback(body: unknown): RatibaCallback {
+  const b = body as any
+  const header = b?.responseHeader ?? b?.ResponseHeader ?? {}
+  const resBody = b?.responseBody ?? b?.ResponseBody ?? {}
+  const data: Array<Record<string, unknown>> = resBody.responseData ?? resBody.ResponseData ?? []
+  const get = (name: string) => {
+    const lower = name.toLowerCase()
+    const item = data.find((i) => String(i.Name ?? i.name ?? '').toLowerCase() === lower)
+    const v = item?.Value ?? item?.value
+    return v === undefined || v === null ? undefined : String(v)
+  }
+  const responseCode = get('responseCode') ?? get('ResultCode') ?? String(header.responseCode ?? '')
+  const transactionId = get('TransactionID')
+  const status = get('Status')
+  const ok =
+    responseCode === '0' &&
+    (status === undefined || status.toUpperCase() === 'OKAY') &&
+    transactionId !== undefined &&
+    !/^0+$/.test(transactionId)
+  return {
+    ok,
+    responseCode,
+    status,
+    transactionId,
+    responseRefId: header.responseRefID ?? header.responseRefId,
+    description: header.responseDescription ?? header.ResultDesc,
+  }
+}
+
+export type C2BConfirmation = {
+  transId: string
+  transAmount: string
+  shortcode: string
+  billRefNumber: string
+  transTime?: string
+  msisdn?: string
+}
+
+/** Parses a C2B confirmation (how Ratiba renewals reach a Paybill). */
+export function parseC2BConfirmation(body: unknown): C2BConfirmation {
+  const b = body as any
+  if (!b?.TransID) throw new Error('Not a C2B confirmation')
+  return {
+    transId: String(b.TransID),
+    transAmount: String(b.TransAmount),
+    shortcode: String(b.BusinessShortCode ?? ''),
+    billRefNumber: String(b.BillRefNumber ?? ''),
+    transTime: b.TransTime ? String(b.TransTime) : undefined,
+    msisdn: b.MSISDN ? String(b.MSISDN) : undefined,
+  }
+}
+
+==> src/daraja/Daraja.ts <==
+/**
+ * Minimal Safaricom Daraja client covering what the `mpesa` MPP method needs:
+ * OAuth, STK Push, STK Push Query and Ratiba (standing orders).
+ *
+ * Server-side only: it holds the consumer secret and passkey.
+ */
+
+export type Environment = 'sandbox' | 'production'
+
+export type DarajaConfig = {
+  environment: Environment
+  consumerKey: string
+  consumerSecret: string
+  /** Business short code used for STK Push (the Paybill, or the store number for tills). */
+  shortcode: string
+  /** Lipa na M-Pesa Online passkey for `shortcode`. */
+  passkey: string
+  /** Override the base URL (tests). */
+  baseUrl?: string
+  /** Inject a fetch implementation (tests). */
+  fetch?: typeof globalThis.fetch
+}
+
+const BASE_URLS: Record<Environment, string> = {
+  sandbox: 'https://sandbox.safaricom.co.ke',
+  production: 'https://api.safaricom.co.ke',
+}
+
+export class DarajaError extends Error {
+  override name = 'DarajaError'
+  constructor(
+    message: string,
+    readonly status?: number,
+    readonly body?: unknown,
+  ) {
+    super(message)
+  }
+}
+
+/** Normalizes 07xx / 01xx / +254 / 254 numbers to the 2547XXXXXXXX form Daraja expects. */
+export function normalizePhone(input: string): string {
+  const digits = input.replace(/[^\d]/g, '')
+  let phone = digits
+  if (/^0[17]\d{8}$/.test(digits)) phone = `254${digits.slice(1)}`
+  else if (/^[17]\d{8}$/.test(digits)) phone = `254${digits}`
+  if (!/^254[17]\d{8}$/.test(phone)) throw new Error(`Not a valid Safaricom number: ${input}`)
+  return phone
+}
+
+/** Daraja timestamps are East Africa Time (UTC+3), formatted yyyyMMddHHmmss. */
+export function darajaTimestamp(now = new Date()): string {
+  const eat = new Date(now.getTime() + 3 * 60 * 60 * 1000)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return (
+    eat.getUTCFullYear() +
+    p(eat.getUTCMonth() + 1) +
+    p(eat.getUTCDate()) +
+    p(eat.getUTCHours()) +
+    p(eat.getUTCMinutes()) +
+    p(eat.getUTCSeconds())
+  )
+}
+
+/** Ratiba dates are yyyymmdd in EAT. */
+export function darajaDate(date: Date): string {
+  return darajaTimestamp(date).slice(0, 8)
+}
+
+export type StkPushParameters = {
+  phone: string
+  amount: string
+  /** Paybill or till receiving funds. Defaults to the configured shortcode. */
+  partyB?: string
+  shortcodeType?: 'paybill' | 'till'
+  /** Max 12 chars. Shown to the customer on the prompt. */
+  accountReference: string
+  /** Max 13 chars. */
+  description: string
+  callbackUrl: string
+}
+
+export type StkPushResult = {
+  MerchantRequestID: string
+  CheckoutRequestID: string
+  ResponseCode: string
+  ResponseDescription: string
+  CustomerMessage?: string
+}
+
+export type StkQueryResult = {
+  ResponseCode: string
+  ResponseDescription: string
+  MerchantRequestID?: string
+  CheckoutRequestID: string
+  /** "0" = paid. Absent or non-zero while pending/failed. */
+  ResultCode?: string
+  ResultDesc?: string
+}
+
+export type StandingOrderParameters = {
+  /** Must be unique per customer. */
+  name: string
+  startDate: Date
+  endDate: Date
+  phone: string
+  amount: string
+  frequency: string
+  /** Paybill or till receiving funds. Defaults to the configured shortcode. */
+  receiver?: string
+  shortcodeType?: 'paybill' | 'till'
+  /** Max 12 alphanumeric chars. Comes back as BillRefNumber on renewals. */
+  accountReference: string
+  /** Max 13 chars. */
+  description: string
+  callbackUrl: string
+}
+
+export type StandingOrderResult = {
+  ResponseHeader?: { responseRefID?: string; responseCode?: string; responseDescription?: string }
+  ResponseBody?: { responseCode?: string; responseDescription?: string }
+}
+
+export class Daraja {
+  readonly baseUrl: string
+  private readonly fetchFn: typeof globalThis.fetch
+  private token?: { value: string; expiresAt: number }
+
+  constructor(readonly config: DarajaConfig) {
+    this.baseUrl = config.baseUrl ?? BASE_URLS[config.environment]
+    this.fetchFn = config.fetch ?? globalThis.fetch.bind(globalThis)
+  }
+
+  /** OAuth client-credentials token, cached until shortly before expiry. */
+  async accessToken(): Promise<string> {
+    if (this.token && this.token.expiresAt > Date.now()) return this.token.value
+    const basic = Buffer.from(`${this.config.consumerKey}:${this.config.consumerSecret}`).toString('base64')
+    const res = await this.fetchFn(`${this.baseUrl}/oauth/v1/generate?grant_type=client_credentials`, {
+      headers: { Authorization: `Basic ${basic}` },
+    })
+    const body = (await res.json().catch(() => undefined)) as
+      | { access_token?: string; expires_in?: string | number }
+      | undefined
+    if (!res.ok || !body?.access_token) throw new DarajaError('Daraja OAuth failed', res.status, body)
+    const ttl = Number(body.expires_in ?? 3599) * 1000
+    this.token = { value: body.access_token, expiresAt: Date.now() + ttl - 60_000 }
+    return body.access_token
+  }
+
+  private password(timestamp: string): string {
+    return Buffer.from(`${this.config.shortcode}${this.config.passkey}${timestamp}`).toString('base64')
+  }
+
+  private async post<T>(path: string, body: unknown): Promise<T> {
+    const token = await this.accessToken()
+    const res = await this.fetchFn(`${this.baseUrl}${path}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const json = (await res.json().catch(() => undefined)) as T | undefined
+    if (!res.ok || json === undefined) throw new DarajaError(`Daraja ${path} failed (${res.status})`, res.status, json)
+    return json
+  }
+
+  /** Lipa na M-Pesa Online: prompts the customer to approve with their PIN. */
+  async stkPush(p: StkPushParameters): Promise<StkPushResult> {
+    const timestamp = darajaTimestamp()
+    const result = await this.post<StkPushResult>('/mpesa/stkpush/v1/processrequest', {
+      BusinessShortCode: this.config.shortcode,
+      Password: this.password(timestamp),
+      Timestamp: timestamp,
+      TransactionType: p.shortcodeType === 'till' ? 'CustomerBuyGoodsOnline' : 'CustomerPayBillOnline',
+      Amount: p.amount,
+      PartyA: normalizePhone(p.phone),
+      PartyB: p.partyB ?? this.config.shortcode,
+      PhoneNumber: normalizePhone(p.phone),
+      CallBackURL: p.callbackUrl,
+      AccountReference: p.accountReference.slice(0, 12),
+      TransactionDesc: p.description.slice(0, 13),
+    })
+    if (result.ResponseCode !== '0')
+      throw new DarajaError(`STK Push rejected: ${result.ResponseDescription}`, undefined, result)
+    return result
+  }
+
+  /** Checks an STK Push when the callback is late or lost. Does not return the receipt number. */
+  async stkQuery(checkoutRequestId: string): Promise<StkQueryResult> {
+    const timestamp = darajaTimestamp()
+    return this.post<StkQueryResult>('/mpesa/stkpushquery/v1/query', {
+      BusinessShortCode: this.config.shortcode,
+      Password: this.password(timestamp),
+      Timestamp: timestamp,
+      CheckoutRequestID: checkoutRequestId,
+    })
+  }
+
+  /** M-Pesa Ratiba: asks the customer to approve a standing order. */
+  async createStandingOrder(p: StandingOrderParameters): Promise<StandingOrderResult> {
+    const result = await this.post<StandingOrderResult>('/standingorder/v1/createStandingOrderExternal', {
+      StandingOrderName: p.name,
+      StartDate: darajaDate(p.startDate),
+      EndDate: darajaDate(p.endDate),
+      BusinessShortCode: p.receiver ?? this.config.shortcode,
+      TransactionType:
+        p.shortcodeType === 'till' ? 'Standing Order Customer Pay Marchant' : 'Standing Order Customer Pay Bill',
+      ReceiverPartyIdentifierType: p.shortcodeType === 'till' ? '2' : '4',
+      Amount: p.amount,
+      PartyA: normalizePhone(p.phone),
+      CallBackURL: p.callbackUrl,
+      AccountReference: p.accountReference.slice(0, 12),
+      TransactionDesc: p.description.slice(0, 13),
+      Frequency: p.frequency,
+    })
+    const code = result.ResponseBody?.responseCode ?? result.ResponseHeader?.responseCode
+    if (code !== undefined && code !== '200')
+      throw new DarajaError(
+        `Ratiba request rejected: ${result.ResponseBody?.responseDescription ?? result.ResponseHeader?.responseDescription}`,
+        undefined,
+        result,
+      )
+    return result
+  }
+}
+
+==> src/index.ts <==
+export * as Methods from './Methods.js'
+export { METHOD_NAME, toRatibaFrequency, addPeriod, RatibaFrequency } from './Methods.js'
+export { normalizePhone } from './daraja/Daraja.js'
+
+==> src/Methods.ts <==
+/**
+ * Shared `mpesa` method definitions for the Machine Payments Protocol.
+ *
+ * Two intents are defined:
+ *
+ * - `charge`        — one-shot payment collected with an STK Push (Lipa na M-Pesa Online).
+ * - `subscription`  — recurring payment backed by an M-Pesa Ratiba standing order.
+ *
+ * M-Pesa can only be debited by the merchant (the server) after the customer
+ * approves on their phone, so both intents use the same pattern: the client
+ * hands the server a phone number via `methodDetails.initiateUrl`, the server
+ * asks Safaricom to prompt the customer, and the client polls
+ * `methodDetails.statusUrl` until the payment (or standing order) is confirmed.
+ * The Credential then references the server-side record, which the server
+ * re-checks against the original Challenge before issuing a Receipt.
+ */
+import { Method, z } from 'mppx'
+
+export const METHOD_NAME = 'mpesa' as const
+
+/** Whole Kenyan shillings. M-Pesa does not support fractional amounts. */
+const kesAmount = () =>
+  z.string().check(z.regex(/^[1-9]\d*$/, 'M-Pesa amounts must be whole shillings (e.g. "50")'))
+
+const shortcodeType = z.optional(z.enum(['paybill', 'till']))
+
+/** Fields every `mpesa` challenge carries so clients know where to start payment. */
+const baseMethodDetails = {
+  /** POST `{ challenge, phone }` here to trigger the customer prompt. */
+  initiateUrl: z.string(),
+  /** GET `?id=<ref>` here to poll payment status. */
+  statusUrl: z.string(),
+  /** Whether `recipient` is a Paybill or a Buy Goods till. Defaults to paybill. */
+  shortcodeType,
+}
+
+// ---------------------------------------------------------------------------
+// charge (STK Push)
+// ---------------------------------------------------------------------------
+
+export const charge = Method.from({
+  intent: 'charge',
+  name: METHOD_NAME,
+  schema: {
+    credential: {
+      payload: z.object({
+        /** Safaricom `CheckoutRequestID` returned by the STK Push. */
+        checkoutRequestId: z.string(),
+      }),
+    },
+    request: z.object({
+      amount: kesAmount(),
+      currency: z.literal('KES'),
+      /** Paybill or till number that receives the funds. */
+      recipient: z.string(),
+      description: z.optional(z.string()),
+      externalId: z.optional(z.string()),
+      methodDetails: z.object(baseMethodDetails),
+    }),
+  },
+})
+
+// ---------------------------------------------------------------------------
+// subscription (Ratiba standing order)
+// ---------------------------------------------------------------------------
+
+export const periodUnits = ['day', 'week', 'month'] as const
+export type PeriodUnit = (typeof periodUnits)[number]
+
+export const subscription = Method.from({
+  intent: 'subscription',
+  name: METHOD_NAME,
+  schema: {
+    credential: {
+      payload: z.object({
+        /** Server-issued reference for the standing order created for this Challenge. */
+        standingOrderRef: z.string(),
+      }),
+    },
+    request: z.object({
+      amount: kesAmount(),
+      currency: z.literal('KES'),
+      periodCount: z.string().check(z.regex(/^[1-9]\d*$/)),
+      periodUnit: z.enum(periodUnits),
+      recipient: z.string(),
+      description: z.optional(z.string()),
+      externalId: z.optional(z.string()),
+      /** RFC 3339 end of the recurring authorization. Maps to the Ratiba EndDate. */
+      subscriptionExpires: z.optional(z.string()),
+      methodDetails: z.object(baseMethodDetails),
+    }),
+  },
+})
+
+// ---------------------------------------------------------------------------
+// Ratiba frequency mapping
+// ---------------------------------------------------------------------------
+
+/**
+ * Ratiba frequency codes:
+ * 1 One Off, 2 Daily, 3 Weekly, 4 Monthly, 5 Bi-Monthly, 6 Quarterly, 7 Half Year, 8 Yearly.
+ */
+export const RatibaFrequency = {
+  oneOff: '1',
+  daily: '2',
+  weekly: '3',
+  monthly: '4',
+  biMonthly: '5',
+  quarterly: '6',
+  halfYear: '7',
+  yearly: '8',
+} as const
+
+/**
+ * Maps an MPP billing period to a Ratiba frequency code.
+ *
+ * The subscription intent requires methods to reject periods they cannot
+ * represent exactly, so anything Ratiba has no code for (e.g. every 2 weeks)
+ * throws instead of being rounded.
+ */
+export function toRatibaFrequency(periodCount: string | number, periodUnit: PeriodUnit): string {
+  const count = Number(periodCount)
+  const key = `${count}:${periodUnit}`
+  const map: Record<string, string> = {
+    '1:day': RatibaFrequency.daily,
+    '1:week': RatibaFrequency.weekly,
+    '1:month': RatibaFrequency.monthly,
+    '2:month': RatibaFrequency.biMonthly,
+    '3:month': RatibaFrequency.quarterly,
+    '6:month': RatibaFrequency.halfYear,
+    '12:month': RatibaFrequency.yearly,
+  }
+  const code = map[key]
+  if (!code)
+    throw new Error(
+      `M-Pesa Ratiba cannot represent a billing period of ${count} ${periodUnit}(s). ` +
+        'Supported: 1 day, 1 week, 1/2/3/6/12 months.',
+    )
+  return code
+}
+
+/** Adds one billing period to a date (calendar-aware for months). */
+export function addPeriod(from: Date, periodCount: string | number, periodUnit: PeriodUnit): Date {
+  const n = Number(periodCount)
+  const d = new Date(from.getTime())
+  if (periodUnit === 'day') d.setUTCDate(d.getUTCDate() + n)
+  else if (periodUnit === 'week') d.setUTCDate(d.getUTCDate() + 7 * n)
+  else d.setUTCMonth(d.getUTCMonth() + n)
+  return d
+}
+
+==> src/server/index.ts <==
+export { mpesa, type MpesaServerConfig, type RequestInfo } from './Mpesa.js'
+export { Daraja, DarajaError, type DarajaConfig } from '../daraja/Daraja.js'
+export * as Callbacks from '../daraja/Callbacks.js'
+export { Mppx, Expires, Store } from 'mppx/server'
+
+==> src/server/Mpesa.ts <==
+import { randomBytes } from 'node:crypto'
+import { Challenge, Method, Receipt, Store } from 'mppx'
+import * as Methods from '../Methods.js'
+import { Daraja, type DarajaConfig, DarajaError, normalizePhone } from '../daraja/Daraja.js'
+import { parseC2BConfirmation, parseRatibaCallback, parseStkCallback } from '../daraja/Callbacks.js'
+import { type InitRecord, keys, type StkRecord, type SubscriptionRecord } from './State.js'
+
+type AnyRecord = StkRecord | SubscriptionRecord | InitRecord | { expires: number; type: 'mppx:replay' } | string
+
+export type RequestInfo = { headers: Headers; url: URL }
+
+export type MpesaServerConfig = {
+  /** Daraja credentials, or a pre-built client. */
+  daraja: DarajaConfig | Daraja
+  /** Durable atomic store. */
+  store: Store.AtomicStore<any>
+  /** Same secret passed to `Mppx.create`. Used to verify Challenges at the initiate endpoint. */
+  secretKey: string
+  /** Public origin Safaricom and clients can reach */
+  publicUrl: string
+  /** Path prefix for the method's routes. @default "/mpesa" */
+  basePath?: string
+  /** Unguessable path segment for Daraja callbacks (callbacks are unsigned). At least 16 chars. */
+  callbackToken: string
+  /** Receiving Paybill/till. @default the Daraja shortcode */
+  recipient?: string
+  shortcodeType?: 'paybill' | 'till'
+  /** AccountReference shown on STK prompts (max 12 chars). @default "MPP" */
+  accountReference?: string
+  /**
+   * Maps a request to a stable customer identity (API key, user id, wallet...).
+   * Needed for subscriptions: MPP says a subscriptionId alone must not grant access,
+   * so later requests are matched to an active subscription through this identity.
+   */
+  identify?: (request: RequestInfo) => string | undefined | Promise<string | undefined>
+  /** Extra time after a period ends before access lapses (Ratiba runs once a day). @default 1 day */
+  gracePeriodMs?: number
+  /** Default subscription length when the Challenge has no `subscriptionExpires`. @default 365 days */
+  defaultSubscriptionMs?: number
+  /** How long a pending STK Push waits for its callback before the status route queries Daraja. @default 20s */
+  stkQueryAfterMs?: number
+  /** Log hook for callbacks and failures. */
+  log?: (event: string, data?: Record<string, unknown>) => void
+}
+
+const DAY = 24 * 60 * 60 * 1000
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+}
+
+function newRef(): string {
+  // 12 uppercase alphanumerics.
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+  const bytes = randomBytes(12)
+  let out = ''
+  for (const b of bytes) out += alphabet[b % alphabet.length]
+  return out
+}
+
+/**
+ * Creates the server side of the `mpesa` payment method.
+ *
+ * Returns the two MPP server methods (pass them to `Mppx.create`) and a
+ * `handle` function that serves the initiate, status and Daraja callback routes.
+ */
+export function mpesa(config: MpesaServerConfig) {
+  if (config.callbackToken.length < 16) throw new Error('callbackToken must be at least 16 characters')
+
+  const daraja = config.daraja instanceof Daraja ? config.daraja : new Daraja(config.daraja)
+  const store = config.store as Store.AtomicStore<Record<string, AnyRecord>>
+  const basePath = (config.basePath ?? '/mpesa').replace(/\/$/, '')
+  const origin = config.publicUrl.replace(/\/$/, '')
+  const recipient = config.recipient ?? daraja.config.shortcode
+  const shortcodeType = config.shortcodeType ?? 'paybill'
+  const grace = config.gracePeriodMs ?? DAY
+  const log = config.log ?? (() => {})
+
+  const urls = {
+    initiate: `${origin}${basePath}/initiate`,
+    status: `${origin}${basePath}/status`,
+    stkCallback: `${origin}${basePath}/callback/stk/${config.callbackToken}`,
+    ratibaCallback: `${origin}${basePath}/callback/ratiba/${config.callbackToken}`,
+    c2bConfirmation: `${origin}${basePath}/callback/c2b/${config.callbackToken}`,
+  }
+
+  const methodDetails = { initiateUrl: urls.initiate, statusUrl: urls.status, shortcodeType }
+  type Defaults = { currency: 'KES'; recipient: string; methodDetails: typeof methodDetails }
+  const defaults: Defaults = { currency: 'KES', recipient, methodDetails }
+
+  const get = async <T>(key: string) => (await store.get(key)) as T | null
+  const put = (key: string, value: AnyRecord) => store.put(key, value)
+
+  /** Atomically mutates a record; returns the updated value (or null if missing). */
+  const mutate = <T extends AnyRecord>(key: string, fn: (current: T) => T | undefined) =>
+    store.update(key, (current) => {
+      if (current === null) return { op: 'noop', result: null }
+      const next = fn(current as T)
+      return next === undefined ? { op: 'noop', result: current as T } : { op: 'set', value: next, result: next }
+    }) as Promise<T | null>
+
+  // -------------------------------------------------------------------------
+  // MPP server methods
+  // -------------------------------------------------------------------------
+
+  const charge = Method.toServer<typeof Methods.charge, Defaults>(Methods.charge, {
+    defaults,
+    async broadcast({ credential }) {
+      const { challenge } = credential
+      const id = credential.payload.checkoutRequestId
+      let rec = await get<StkRecord>(keys.stk(id))
+      if (!rec || rec.kind !== 'stk') throw new Error('Unknown M-Pesa payment')
+      if (rec.challengeId !== challenge.id) throw new Error('M-Pesa payment was made for a different challenge')
+      if (rec.amount !== challenge.request.amount) throw new Error('M-Pesa amount does not match the challenge')
+      if (rec.recipient !== challenge.request.recipient) throw new Error('M-Pesa recipient does not match the challenge')
+      if (rec.status === 'pending') rec = (await refreshStk(id)) ?? rec
+      if (rec.status !== 'paid') throw new Error(`M-Pesa payment not completed: ${rec.reason ?? rec.status}`)
+
+      const claimed = await Store.tryClaim(store, keys.usedStk(id), Date.now() + 90 * DAY)
+      if (!claimed) throw new Error('M-Pesa payment has already been redeemed')
+      await mutate<StkRecord>(keys.stk(id), (r) => ({ ...r, consumedAt: Date.now() }))
+
+      return Receipt.from({
+        method: Methods.METHOD_NAME,
+        reference: rec.mpesaReceiptNumber ?? id,
+        status: 'success',
+        timestamp: new Date().toISOString(),
+        ...(challenge.request.externalId ? { externalId: challenge.request.externalId } : {}),
+      })
+    },
+  })
+
+  const subscription = Method.toServer<typeof Methods.subscription, Defaults>(Methods.subscription, {
+    defaults,
+    async request({ request }) {
+      // Reject periods Ratiba cannot represent before a Challenge is ever issued.
+      Methods.toRatibaFrequency(request.periodCount, request.periodUnit)
+      return request
+    },
+    async authorize({ input, request }) {
+      if (!config.identify) return undefined
+      const identity = await config.identify({ headers: input.headers, url: new URL(input.url) })
+      if (!identity) return undefined
+      const ref = await get<string>(keys.identity(identity))
+      if (!ref) return undefined
+      const rec = await get<SubscriptionRecord>(keys.sub(ref))
+      if (!rec || !isActive(rec)) return undefined
+      if (
+        rec.amount !== request.amount ||
+        rec.periodCount !== request.periodCount ||
+        rec.periodUnit !== request.periodUnit ||
+        rec.recipient !== request.recipient
+      )
+        return undefined
+      return { receipt: subscriptionReceipt(rec, request.externalId) }
+    },
+    async broadcast({ credential, envelope }) {
+      const { challenge } = credential
+      const ref = credential.payload.standingOrderRef
+      const rec = await get<SubscriptionRecord>(keys.sub(ref))
+      if (!rec || rec.kind !== 'subscription') throw new Error('Unknown M-Pesa standing order')
+      if (rec.challengeId !== challenge.id) throw new Error('Standing order was created for a different challenge')
+      const r = challenge.request
+      if (
+        rec.amount !== r.amount ||
+        rec.periodCount !== r.periodCount ||
+        rec.periodUnit !== r.periodUnit ||
+        rec.recipient !== r.recipient
+      )
+        throw new Error('Standing order terms do not match the challenge')
+      if (!isActive(rec)) throw new Error(`Standing order not active: ${rec.reason ?? rec.status}`)
+
+      if (config.identify && envelope?.capturedRequest) {
+        const identity = await config.identify({
+          headers: envelope.capturedRequest.headers,
+          url: envelope.capturedRequest.url,
+        })
+        if (identity) {
+          await put(keys.identity(identity), ref)
+          await mutate<SubscriptionRecord>(keys.sub(ref), (s) => ({ ...s, identity }))
+        }
+      }
+      return subscriptionReceipt(rec, r.externalId)
+    },
+  })
+
+  function isActive(rec: SubscriptionRecord, now = Date.now()) {
+    return rec.status === 'active' && rec.paidThrough !== undefined && rec.paidThrough + grace > now && rec.expiresAt > now
+  }
+
+  function subscriptionReceipt(rec: SubscriptionRecord, externalId?: string) {
+    return Receipt.from({
+      method: Methods.METHOD_NAME,
+      reference: rec.lastTransactionId ?? rec.ref,
+      subscriptionId: rec.ref,
+      status: 'success',
+      timestamp: new Date().toISOString(),
+      ...(externalId ? { externalId } : {}),
+    })
+  }
+
+  /** Falls back to STK Push Query when the callback is late. */
+  async function refreshStk(id: string): Promise<StkRecord | null> {
+    let result
+    try {
+      result = await daraja.stkQuery(id)
+    } catch (error) {
+      // Daraja answers "still processing" with an HTTP error; treat as pending.
+      log('stk.query.pending', { id, error: String(error) })
+      return null
+    }
+    if (result.ResultCode === undefined) return null
+    return mutate<StkRecord>(keys.stk(id), (r) => {
+      if (r.status !== 'pending') return undefined
+      return result.ResultCode === '0'
+        ? { ...r, status: 'paid' }
+        : { ...r, status: 'failed', reason: result.ResultDesc ?? `ResultCode ${result.ResultCode}` }
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // HTTP routes
+  // -------------------------------------------------------------------------
+
+  async function initiate(req: Request): Promise<Response> {
+    let body: { challenge?: string; phone?: string }
+    try {
+      body = (await req.json()) as typeof body
+    } catch {
+      return json({ error: 'invalid_json' }, 400)
+    }
+    if (!body.challenge || !body.phone) return json({ error: 'challenge and phone are required' }, 400)
+
+    let phone: string
+    try {
+      phone = normalizePhone(body.phone)
+    } catch (e) {
+      return json({ error: 'invalid_phone', message: (e as Error).message }, 400)
+    }
+
+    let challenge: Challenge.Challenge
+    try {
+      challenge = Challenge.deserialize(body.challenge)
+    } catch {
+      return json({ error: 'invalid_challenge' }, 400)
+    }
+    if (!Challenge.verify(challenge, { secretKey: config.secretKey }))
+      return json({ error: 'challenge_not_issued_here' }, 400)
+    if (challenge.method !== Methods.METHOD_NAME) return json({ error: 'wrong_method' }, 400)
+    if (challenge.expires && Date.parse(challenge.expires) < Date.now()) return json({ error: 'challenge_expired' }, 400)
+
+    // Idempotency: one STK Push / standing order per Challenge.
+    type Lock = { won: true } | { won: false; existing: InitRecord }
+    const lock = await store.update<string, Lock>(keys.init(challenge.id), (current) =>
+      current === null
+        ? { op: 'set', value: { state: 'starting' } as InitRecord, result: { won: true } }
+        : { op: 'noop', result: { won: false, existing: current as InitRecord } },
+    )
+    if (!lock.won) {
+      const existing = lock.existing
+      if (existing.state === 'started') return json({ id: existing.id, kind: existing.kind, status: 'pending' })
+      return json({ error: 'in_progress' }, 409)
+    }
+
+    try {
+      if (challenge.intent === 'charge') return await startCharge(challenge, phone)
+      if (challenge.intent === 'subscription') return await startSubscription(challenge, phone)
+      await store.delete(keys.init(challenge.id))
+      return json({ error: 'unsupported_intent' }, 400)
+    } catch (error) {
+      await store.delete(keys.init(challenge.id))
+      log('initiate.failed', { challengeId: challenge.id, error: String(error) })
+      const status = error instanceof DarajaError ? 502 : 400
+      return json({ error: 'initiate_failed', message: (error as Error).message }, status)
+    }
+  }
+
+  async function startCharge(challenge: Challenge.Challenge, phone: string) {
+    const request = challenge.request as { amount: string; recipient: string; description?: string }
+    const push = await daraja.stkPush({
+      phone,
+      amount: request.amount,
+      partyB: request.recipient,
+      shortcodeType,
+      accountReference: config.accountReference ?? 'MPP',
+      description: request.description ?? 'MPP payment',
+      callbackUrl: urls.stkCallback,
+    })
+    const id = push.CheckoutRequestID
+    const rec: StkRecord = {
+      kind: 'stk',
+      challengeId: challenge.id,
+      amount: request.amount,
+      recipient: request.recipient,
+      phone,
+      status: 'pending',
+      createdAt: Date.now(),
+    }
+    await put(keys.stk(id), rec)
+    await put(keys.init(challenge.id), { state: 'started', id, kind: 'stk' })
+    return json({ id, kind: 'stk', status: 'pending', message: push.CustomerMessage ?? 'Approve the M-Pesa prompt on your phone' })
+  }
+
+  async function startSubscription(challenge: Challenge.Challenge, phone: string) {
+    const request = challenge.request as {
+      amount: string
+      recipient: string
+      periodCount: string
+      periodUnit: Methods.PeriodUnit
+      description?: string
+      subscriptionExpires?: string
+    }
+    const frequency = Methods.toRatibaFrequency(request.periodCount, request.periodUnit)
+    const ref = newRef()
+    const now = new Date()
+    const expiresAt = request.subscriptionExpires
+      ? Date.parse(request.subscriptionExpires)
+      : now.getTime() + (config.defaultSubscriptionMs ?? 365 * DAY)
+
+    const rec: SubscriptionRecord = {
+      kind: 'subscription',
+      ref,
+      challengeId: challenge.id,
+      amount: request.amount,
+      recipient: request.recipient,
+      periodCount: request.periodCount,
+      periodUnit: request.periodUnit,
+      phone,
+      accountReference: ref,
+      status: 'pending',
+      createdAt: now.getTime(),
+      expiresAt,
+    }
+    // Write before calling Daraja so a fast callback always finds the record.
+    await put(keys.sub(ref), rec)
+    await put(keys.account(ref), ref)
+    await daraja.createStandingOrder({
+      name: `MPP ${ref}`,
+      startDate: now,
+      endDate: new Date(expiresAt),
+      phone,
+      amount: request.amount,
+      frequency,
+      receiver: request.recipient,
+      shortcodeType,
+      accountReference: ref,
+      description: (request.description ?? 'MPP sub').slice(0, 13),
+      callbackUrl: `${urls.ratibaCallback}?ref=${ref}`,
+    })
+    await put(keys.init(challenge.id), { state: 'started', id: ref, kind: 'subscription' })
+    return json({
+      id: ref,
+      kind: 'subscription',
+      status: 'pending',
+      message: 'Approve the M-Pesa Ratiba standing order on your phone',
+    })
+  }
+
+  async function status(req: Request): Promise<Response> {
+    const id = new URL(req.url).searchParams.get('id')
+    if (!id) return json({ error: 'id is required' }, 400)
+
+    const stk = await get<StkRecord>(keys.stk(id))
+    if (stk) {
+      let rec = stk
+      if (rec.status === 'pending' && Date.now() - rec.createdAt > (config.stkQueryAfterMs ?? 20_000))
+        rec = (await refreshStk(id)) ?? rec
+      return json({ id, kind: 'stk', status: rec.status, reference: rec.mpesaReceiptNumber, reason: rec.reason })
+    }
+    const sub = await get<SubscriptionRecord>(keys.sub(id))
+    if (sub)
+      return json({
+        id,
+        kind: 'subscription',
+        status: sub.status,
+        reference: sub.lastTransactionId,
+        paidThrough: sub.paidThrough ? new Date(sub.paidThrough).toISOString() : undefined,
+        reason: sub.reason,
+      })
+    return json({ error: 'not_found' }, 404)
+  }
+
+  async function stkCallback(req: Request): Promise<Response> {
+    const cb = parseStkCallback(await req.json())
+    log('callback.stk', { ...cb })
+    await mutate<StkRecord>(keys.stk(cb.checkoutRequestId), (r) => {
+      if (r.status !== 'pending') return undefined
+      if (cb.resultCode !== 0) return { ...r, status: 'failed', reason: cb.resultDesc }
+      if (cb.amount !== undefined && Number(cb.amount) !== Number(r.amount))
+        return { ...r, status: 'failed', reason: `amount mismatch: paid ${cb.amount}, expected ${r.amount}` }
+      return { ...r, status: 'paid', mpesaReceiptNumber: cb.mpesaReceiptNumber }
+    })
+    return json({ ResultCode: 0, ResultDesc: 'Accepted' })
+  }
+
+  async function ratibaCallback(req: Request): Promise<Response> {
+    const ref = new URL(req.url).searchParams.get('ref')
+    const cb = parseRatibaCallback(await req.json())
+    log('callback.ratiba', { ref, ...cb })
+    if (ref) {
+      await mutate<SubscriptionRecord>(keys.sub(ref), (s) => {
+        if (s.status !== 'pending') return undefined
+        if (!cb.ok) return { ...s, status: 'failed', reason: cb.description ?? `responseCode ${cb.responseCode}` }
+        const now = new Date()
+        return {
+          ...s,
+          status: 'active',
+          activatedAt: now.getTime(),
+          paidThrough: Methods.addPeriod(now, s.periodCount, s.periodUnit).getTime(),
+          lastTransactionId: cb.transactionId,
+        }
+      })
+      if (cb.transactionId && cb.ok) await Store.tryClaim(store, keys.usedTrans(cb.transactionId), Date.now() + 400 * DAY)
+    }
+    return json({ ResultCode: 0, ResultDesc: 'Accepted' })
+  }
+
+  /** Renewal collections arrive on the Paybill's C2B confirmation URL. */
+  async function c2bCallback(req: Request): Promise<Response> {
+    const c2b = parseC2BConfirmation(await req.json())
+    log('callback.c2b', { ...c2b })
+    const ref = await get<string>(keys.account(c2b.billRefNumber))
+    if (ref && (await Store.tryClaim(store, keys.usedTrans(c2b.transId), Date.now() + 400 * DAY))) {
+      await mutate<SubscriptionRecord>(keys.sub(ref), (s) => {
+        if (s.status !== 'active' || Number(c2b.transAmount) < Number(s.amount)) return undefined
+        const now = Date.now()
+        const base = s.paidThrough !== undefined && s.paidThrough + grace > now ? s.paidThrough : now
+        return {
+          ...s,
+          paidThrough: Methods.addPeriod(new Date(base), s.periodCount, s.periodUnit).getTime(),
+          lastTransactionId: c2b.transId,
+        }
+      })
+    }
+    return json({ ResultCode: 0, ResultDesc: 'Accepted' })
+  }
+
+  /**
+   * Handles the method's routes. Returns `undefined` for paths it does not own,
+   * so it can sit in front of any fetch-style router.
+   */
+  async function handle(req: Request): Promise<Response | undefined> {
+    const { pathname } = new URL(req.url)
+    if (!pathname.startsWith(`${basePath}/`)) return undefined
+    const route = pathname.slice(basePath.length)
+    try {
+      if (req.method === 'POST' && route === '/initiate') return await initiate(req)
+      if (req.method === 'GET' && route === '/status') return await status(req)
+      if (req.method === 'POST' && route === `/callback/stk/${config.callbackToken}`) return await stkCallback(req)
+      if (req.method === 'POST' && route === `/callback/ratiba/${config.callbackToken}`) return await ratibaCallback(req)
+      if (req.method === 'POST' && route === `/callback/c2b/${config.callbackToken}`) return await c2bCallback(req)
+    } catch (error) {
+      log('route.error', { route, error: String(error) })
+      return json({ error: 'bad_request' }, 400)
+    }
+    return undefined
+  }
+
+  return {
+    charge,
+    subscription,
+    handle,
+    /** URLs to register with Safaricom (the C2B confirmation URL is needed for Ratiba renewals). */
+    urls,
+    daraja,
+  }
+}
+
+==> src/server/State.ts <==
+/** Server-side records kept in the configured mppx Store. All values are JSON-safe. */
+
+export type StkRecord = {
+  kind: 'stk'
+  challengeId: string
+  amount: string
+  recipient: string
+  phone: string
+  status: 'pending' | 'paid' | 'failed'
+  mpesaReceiptNumber?: string
+  reason?: string
+  createdAt: number
+  /** Set once a Credential referencing this payment has been redeemed. */
+  consumedAt?: number
+}
+
+export type SubscriptionRecord = {
+  kind: 'subscription'
+  ref: string
+  challengeId: string
+  amount: string
+  recipient: string
+  periodCount: string
+  periodUnit: 'day' | 'week' | 'month'
+  phone: string
+  /** Sent to Ratiba as AccountReference; comes back as BillRefNumber on renewals. */
+  accountReference: string
+  status: 'pending' | 'active' | 'failed'
+  reason?: string
+  createdAt: number
+  activatedAt?: number
+  /** Access is paid up to this instant (ms). */
+  paidThrough?: number
+  lastTransactionId?: string
+  identity?: string
+  expiresAt: number
+}
+
+export type InitRecord = { state: 'starting' } | { state: 'started'; id: string; kind: 'stk' | 'subscription' }
+
+export const keys = {
+  init: (challengeId: string) => `mpesa:init:${challengeId}`,
+  stk: (checkoutRequestId: string) => `mpesa:stk:${checkoutRequestId}`,
+  sub: (ref: string) => `mpesa:sub:${ref}`,
+  account: (accountReference: string) => `mpesa:acct:${accountReference}`,
+  identity: (identity: string) => `mpesa:identity:${identity}`,
+  usedStk: (checkoutRequestId: string) => `mpesa:used:stk:${checkoutRequestId}`,
+  usedTrans: (transId: string) => `mpesa:used:trans:${transId}`,
+}
+
+==> test/examples.test.ts <==
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { inProcess } from '../examples/shared/runtime.js'
+import { runSokoAgent } from '../examples/soko-bei/agent.js'
+import { PLAN, createRuntimeForSoko, createSokoBei } from '../examples/soko-bei/server.js'
+import { runFleetAgent, runPlantingAgent } from '../examples/weather/agents.js'
+import { createMvua, createRuntimeForMvua } from '../examples/weather/server.js'
+
+process.env.WEATHER_SOURCE = 'simulated'
+
+const quiet = { quiet: true, simulator: { approveAfterMs: 30, onPhone: () => {} } }
+
+function recorder() {
+  const lines: string[] = []
+  return { lines, say: (l: string) => lines.push(l) }
+}
+
+describe('example: Soko Bei', () => {
+  it('free catalogue is reachable without paying', async () => {
+    const rt = createRuntimeForSoko(quiet)
+    const res = await inProcess(createSokoBei(rt))('http://localhost:3001/')
+    assert.equal(res.status, 200)
+  })
+
+  it('offers both intents in one 402', async () => {
+    const rt = createRuntimeForSoko(quiet)
+    const res = await inProcess(createSokoBei(rt))('http://localhost:3001/prices?crop=maize&market=Kitale')
+    assert.equal(res.status, 402)
+    const header = res.headers.get('www-authenticate') ?? ''
+    assert.match(header, /intent="subscription"/)
+    assert.match(header, /intent="charge"/)
+  })
+
+  it('subscribes once, reuses the plan, then renews from Ratiba', async () => {
+    const rt = createRuntimeForSoko(quiet)
+    const fetch = inProcess(createSokoBei(rt))
+    const opts = { apiUrl: 'http://localhost:3001', phone: '0712345678', agentToken: 'tok-wanjiku', fetch, pollIntervalMs: 10 }
+
+    const a = recorder()
+    const first = await runSokoAgent({ ...opts, say: a.say })
+    assert.ok(first.subscriptionId)
+    assert.ok(a.lines.some((l) => l.includes("I'll take the plan")))
+    assert.equal(a.lines.filter((l) => l.includes('approve the M-Pesa prompt')).length, 1)
+
+    const b = recorder()
+    await runSokoAgent({ ...opts, say: b.say })
+    assert.equal(b.lines.filter((l) => l.includes('approve')).length, 0, 'no prompt while the plan is active')
+
+    const status = async () =>
+      Date.parse(((await (await fetch(`http://localhost:3001/mpesa/status?id=${first.subscriptionId}`)).json()) as any).paidThrough)
+    const before = await status()
+    await rt.simulator!.collectRenewal(rt.m.urls.c2bConfirmation, first.subscriptionId!, PLAN.amount, rt.shortcode)
+    assert.equal((await status()) - before, 7 * 86_400_000)
+  })
+
+  it('rejects unknown markets before asking for payment', async () => {
+    const rt = createRuntimeForSoko(quiet)
+    const res = await inProcess(createSokoBei(rt))('http://localhost:3001/prices?crop=maize&market=Atlantis')
+    assert.equal(res.status, 400)
+  })
+})
+
+describe('example: Mvua weather', () => {
+  it('planting agent pays once per forecast', async () => {
+    const rt = createRuntimeForMvua(quiet)
+    const fetch = inProcess(createMvua(rt))
+    const r = recorder()
+    await runPlantingAgent({ apiUrl: 'http://localhost:3002', phone: '0722111222', agentToken: 't1', fetch, pollIntervalMs: 10, say: r.say })
+    assert.ok(r.lines.some((l) => l.includes('per-call price')))
+    assert.ok(r.lines.some((l) => /Plant on|Hold off/.test(l)))
+  })
+
+  it('fleet agent takes the daily plan and is not prompted again', async () => {
+    const rt = createRuntimeForMvua(quiet)
+    const fetch = inProcess(createMvua(rt))
+    const opts = { apiUrl: 'http://localhost:3002', phone: '0733444555', agentToken: 't2', fetch, pollIntervalMs: 10 }
+    const a = recorder()
+    await runFleetAgent({ ...opts, say: a.say })
+    assert.ok(a.lines.some((l) => l.includes("I'll take the plan")))
+    assert.equal(a.lines.filter((l) => l.includes('approve')).length, 1)
+    const b = recorder()
+    await runFleetAgent({ ...opts, say: b.say })
+    assert.equal(b.lines.filter((l) => l.includes('approve')).length, 0)
+  })
+})
+
+==> test/harness.ts <==
+/**
+ * In-process test harness: a fake Daraja, an MPP-protected API using the
+ * `mpesa` method, and a client whose fetch is routed straight to that API.
+ */
+import { Receipt } from 'mppx'
+import { Mppx as ClientMppx } from 'mppx/client'
+import { Mppx, Store, mpesa } from '../src/server/index.js'
+import * as client from '../src/client/index.js'
+
+export type Scenario = 'approve' | 'cancel' | 'wrongAmount' | 'silent'
+
+export const SECRET = 'test-secret-key-0123456789-abcdefghij'
+export const ORIGIN = 'https://api.test'
+export const TOKEN = 'cbtoken_0123456789abcdef'
+
+export function createHarness() {
+  const state = {
+    scenario: 'approve' as Scenario,
+    ratibaScenario: 'approve' as 'approve' | 'decline',
+    stkPushes: [] as any[],
+    standingOrders: [] as any[],
+    checkoutCounter: 0,
+  }
+  const store = Store.memory()
+
+  // Forward-declared so the fake Daraja can deliver callbacks to the app.
+  let app: (req: Request) => Promise<Response>
+
+  const deliver = (url: string, body: unknown, delay = 20) =>
+    setTimeout(() => {
+      void app(new Request(url, { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }))
+    }, delay)
+
+  const darajaFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input))
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined
+    if (url.pathname === '/oauth/v1/generate') return Response.json({ access_token: 'tok', expires_in: '3599' })
+
+    if (url.pathname === '/mpesa/stkpush/v1/processrequest') {
+      state.stkPushes.push(body)
+      const id = `ws_CO_${++state.checkoutCounter}`
+      const amount = state.scenario === 'wrongAmount' ? String(Number(body.Amount) - 1) : body.Amount
+      if (state.scenario === 'approve' || state.scenario === 'wrongAmount')
+        deliver(body.CallBackURL, {
+          Body: {
+            stkCallback: {
+              MerchantRequestID: 'm1',
+              CheckoutRequestID: id,
+              ResultCode: 0,
+              ResultDesc: 'The service request is processed successfully.',
+              CallbackMetadata: {
+                Item: [
+                  { Name: 'Amount', Value: Number(amount) },
+                  { Name: 'MpesaReceiptNumber', Value: `QK${state.checkoutCounter}ABCDEF` },
+                  { Name: 'TransactionDate', Value: 20261011203000 },
+                  { Name: 'PhoneNumber', Value: Number(body.PhoneNumber) },
+                ],
+              },
+            },
+          },
+        })
+      if (state.scenario === 'cancel')
+        deliver(body.CallBackURL, {
+          Body: { stkCallback: { MerchantRequestID: 'm1', CheckoutRequestID: id, ResultCode: 1032, ResultDesc: 'Request cancelled by user' } },
+        })
+      return Response.json({
+        MerchantRequestID: 'm1',
+        CheckoutRequestID: id,
+        ResponseCode: '0',
+        ResponseDescription: 'Success. Request accepted for processing',
+        CustomerMessage: 'Success. Request accepted for processing',
+      })
+    }
+
+    if (url.pathname === '/mpesa/stkpushquery/v1/query') {
+      // "silent" = callback lost but customer paid; the query is the fallback.
+      return Response.json({ ResponseCode: '0', ResponseDescription: 'ok', CheckoutRequestID: body.CheckoutRequestID, ResultCode: '0', ResultDesc: 'Processed' })
+    }
+
+    if (url.pathname === '/standingorder/v1/createStandingOrderExternal') {
+      state.standingOrders.push(body)
+      const ok = state.ratibaScenario === 'approve'
+      deliver(body.CallBackURL, {
+        responseHeader: { responseRefID: 'r1', requestRefID: 'q1', responseCode: ok ? '0' : '1037', responseDescription: ok ? 'The service request is processed successfully' : 'Error' },
+        responseBody: {
+          responseData: [
+            { name: 'TransactionID', value: ok ? 'SC8F2IQMH5' : '0000000000' },
+            { name: 'responseCode', value: ok ? '0' : '1037' },
+            { name: 'Status', value: ok ? 'OKAY' : 'ERROR' },
+            { name: 'Msisdn', value: '254******867' },
+          ],
+        },
+      })
+      return Response.json({
+        ResponseHeader: { responseRefID: 'r1', responseCode: '200', responseDescription: 'Request accepted for processing' },
+        ResponseBody: { responseDescription: 'Request accepted for processing', responseCode: '200' },
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }
+
+  const m = mpesa({
+    daraja: { environment: 'sandbox', consumerKey: 'k', consumerSecret: 's', shortcode: '174379', passkey: 'pk', fetch: darajaFetch },
+    store,
+    secretKey: SECRET,
+    publicUrl: ORIGIN,
+    callbackToken: TOKEN,
+    identify: ({ headers }) => headers.get('x-user') ?? undefined,
+    stkQueryAfterMs: 50,
+  })
+
+  const mppx = Mppx.create({ methods: [m.charge, m.subscription], secretKey: SECRET, realm: 'api.test' })
+
+  app = async (req) => {
+    const handled = await m.handle(req)
+    if (handled) return handled
+    const { pathname } = new URL(req.url)
+    if (pathname === '/premium') {
+      const r = await mppx.mpesa.charge({ amount: '10', description: 'Premium call', expires: new Date(Date.now() + 10 * 60_000) })(req)
+      if (r.status === 402) return r.challenge
+      return r.withReceipt(Response.json({ data: 'premium content' }))
+    }
+    if (pathname === '/plan') {
+      const r = await mppx.mpesa.subscription({ amount: '500', periodCount: '1', periodUnit: 'month', expires: new Date(Date.now() + 10 * 60_000) })(req)
+      if (r.status === 402) return r.challenge
+      return r.withReceipt(Response.json({ data: 'plan content' }))
+    }
+    return new Response('not found', { status: 404 })
+  }
+
+  const appFetch: typeof fetch = async (input, init) => app(input instanceof Request ? input : new Request(String(input), init))
+
+  function makeClient(opts: Partial<client.MpesaClientParameters> = {}) {
+    const prompts: string[] = []
+    const params: client.MpesaClientParameters = {
+      phone: '0712345678',
+      pollIntervalMs: 10,
+      timeoutMs: 3000,
+      fetch: appFetch,
+      onPrompt: ({ message }) => prompts.push(message),
+      ...opts,
+    }
+    const c = ClientMppx.create({ methods: [...client.mpesa(params)], polyfill: false, fetch: appFetch })
+    return { fetch: c.fetch, prompts }
+  }
+
+  return { state, store, m, mppx, app, appFetch, makeClient, receiptOf: (r: Response) => Receipt.fromResponse(r) }
+}
+
+==> test/mpesa.test.ts <==
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { Challenge } from 'mppx'
+import * as client from '../src/client/index.js'
+import { addPeriod, normalizePhone, toRatibaFrequency } from '../src/index.js'
+import { Callbacks } from '../src/server/index.js'
+import { keys, type SubscriptionRecord } from '../src/server/State.js'
+import { ORIGIN, TOKEN, createHarness } from './harness.js'
+
+describe('helpers', () => {
+  it('normalizes Safaricom numbers', () => {
+    assert.equal(normalizePhone('0712345678'), '254712345678')
+    assert.equal(normalizePhone('+254 712 345 678'), '254712345678')
+    assert.equal(normalizePhone('0110345678'), '254110345678')
+    assert.throws(() => normalizePhone('12345'))
+  })
+
+  it('maps periods to Ratiba frequencies and rejects unrepresentable ones', () => {
+    assert.equal(toRatibaFrequency('1', 'day'), '2')
+    assert.equal(toRatibaFrequency('1', 'week'), '3')
+    assert.equal(toRatibaFrequency('1', 'month'), '4')
+    assert.equal(toRatibaFrequency('3', 'month'), '6')
+    assert.equal(toRatibaFrequency('12', 'month'), '8')
+    assert.throws(() => toRatibaFrequency('2', 'week'), /cannot represent/)
+  })
+
+  it('adds calendar months', () => {
+    assert.equal(addPeriod(new Date('2026-01-15T00:00:00Z'), '1', 'month').toISOString(), '2026-02-15T00:00:00.000Z')
+  })
+
+  it('parses Ratiba callbacks with either key casing', () => {
+    const ok = Callbacks.parseRatibaCallback({
+      ResponseHeader: { responseCode: '0' },
+      ResponseBody: { ResponseData: [{ Name: 'TransactionID', Value: 'SC8F2IQMH5' }, { Name: 'responseCode', Value: '0' }, { Name: 'Status', Value: 'OKAY' }] },
+    })
+    assert.equal(ok.ok, true)
+    const bad = Callbacks.parseRatibaCallback({
+      responseHeader: { responseCode: '1037' },
+      responseBody: { responseData: [{ name: 'TransactionID', value: '0000000000' }, { name: 'responseCode', value: '1037' }] },
+    })
+    assert.equal(bad.ok, false)
+  })
+})
+
+describe('charge (STK Push)', () => {
+  it('pays a 402 end to end and returns an M-Pesa receipt', async () => {
+    const h = createHarness()
+    const c = h.makeClient()
+    const res = await c.fetch(`${ORIGIN}/premium`)
+    assert.equal(res.status, 200)
+    assert.deepEqual(await res.json(), { data: 'premium content' })
+    const receipt = h.receiptOf(res)
+    assert.equal(receipt.method, 'mpesa')
+    assert.equal(receipt.reference, 'QK1ABCDEF')
+    assert.equal(c.prompts.length, 1)
+    // The STK Push used the challenge's amount and the normalized phone.
+    assert.equal(h.state.stkPushes[0].Amount, '10')
+    assert.equal(h.state.stkPushes[0].PartyA, '254712345678')
+    assert.equal(h.state.stkPushes[0].CallBackURL, `${ORIGIN}/mpesa/callback/stk/${TOKEN}`)
+  })
+
+  it('rejects a replayed credential', async () => {
+    const h = createHarness()
+    const first = await h.appFetch(`${ORIGIN}/premium`)
+    assert.equal(first.status, 402)
+    const challenge = Challenge.fromResponse(first)
+    const method = client.charge({ phone: '0712345678', pollIntervalMs: 10, fetch: h.appFetch })
+    const credential = await method.createCredential({ challenge: challenge as any })
+    const header = Challenge.credentialHeader(challenge)
+
+    const ok = await h.appFetch(`${ORIGIN}/premium`, { headers: { [header]: `Payment ${credential.replace(/^Payment\s+/, '')}` } })
+    assert.equal(ok.status, 200)
+    const replay = await h.appFetch(`${ORIGIN}/premium`, { headers: { [header]: `Payment ${credential.replace(/^Payment\s+/, '')}` } })
+    assert.notEqual(replay.status, 200)
+  })
+
+  it('fails when the customer cancels the prompt', async () => {
+    const h = createHarness()
+    h.state.scenario = 'cancel'
+    const c = h.makeClient()
+    await assert.rejects(c.fetch(`${ORIGIN}/premium`), /cancelled by user/)
+  })
+
+  it('fails when Safaricom reports a different amount', async () => {
+    const h = createHarness()
+    h.state.scenario = 'wrongAmount'
+    const c = h.makeClient()
+    await assert.rejects(c.fetch(`${ORIGIN}/premium`), /amount mismatch/)
+  })
+
+  it('recovers a lost callback with STK Push Query', async () => {
+    const h = createHarness()
+    h.state.scenario = 'silent'
+    const c = h.makeClient()
+    const res = await c.fetch(`${ORIGIN}/premium`)
+    assert.equal(res.status, 200)
+    assert.match(h.receiptOf(res).reference, /^ws_CO_/)
+  })
+
+  it('enforces the client spend cap before prompting anyone', async () => {
+    const h = createHarness()
+    const c = h.makeClient({ maxChargeAmount: 5 })
+    await assert.rejects(c.fetch(`${ORIGIN}/premium`), /maxChargeAmount/)
+    assert.equal(h.state.stkPushes.length, 0)
+  })
+
+  it('refuses challenges this server did not issue', async () => {
+    const h = createHarness()
+    const first = await h.appFetch(`${ORIGIN}/premium`)
+    const challenge = Challenge.fromResponse(first)
+    const forged = { ...challenge, request: { ...challenge.request, amount: '1' } }
+    const res = await h.appFetch(`${ORIGIN}/mpesa/initiate`, {
+      method: 'POST',
+      body: JSON.stringify({ challenge: Challenge.serialize(forged as any), phone: '0712345678' }),
+    })
+    assert.equal(res.status, 400)
+    assert.equal(((await res.json()) as any).error, 'challenge_not_issued_here')
+    assert.equal(h.state.stkPushes.length, 0)
+  })
+
+  it('only sends one STK Push per challenge', async () => {
+    const h = createHarness()
+    const challenge = Challenge.fromResponse(await h.appFetch(`${ORIGIN}/premium`))
+    const body = JSON.stringify({ challenge: Challenge.serialize(challenge), phone: '0712345678' })
+    const [a, b] = await Promise.all([
+      h.appFetch(`${ORIGIN}/mpesa/initiate`, { method: 'POST', body }),
+      h.appFetch(`${ORIGIN}/mpesa/initiate`, { method: 'POST', body }),
+    ])
+    for (const r of [a, b]) assert.ok([200, 409].includes(r.status), `unexpected status ${r.status}`)
+    const again = await h.appFetch(`${ORIGIN}/mpesa/initiate`, { method: 'POST', body })
+    assert.equal(again.status, 200)
+    assert.equal(h.state.stkPushes.length, 1)
+  })
+})
+
+describe('subscription (Ratiba)', () => {
+  it('activates via a standing order, then reuses it without new prompts', async () => {
+    const h = createHarness()
+    const c = h.makeClient()
+    const res = await c.fetch(`${ORIGIN}/plan`, { headers: { 'x-user': 'alice' } })
+    assert.equal(res.status, 200)
+    const receipt = h.receiptOf(res)
+    assert.ok(receipt.subscriptionId)
+    assert.equal(receipt.reference, 'SC8F2IQMH5')
+
+    const order = h.state.standingOrders[0]
+    assert.equal(order.Frequency, '4')
+    assert.equal(order.Amount, '500')
+    assert.equal(order.TransactionType, 'Standing Order Customer Pay Bill')
+    assert.equal(order.AccountReference, receipt.subscriptionId)
+
+    // Later request from the same customer: no 402, no new standing order.
+    const again = await h.appFetch(`${ORIGIN}/plan`, { headers: { 'x-user': 'alice' } })
+    assert.equal(again.status, 200)
+    assert.equal(h.state.standingOrders.length, 1)
+
+    // A different customer still gets a 402.
+    const bob = await h.appFetch(`${ORIGIN}/plan`, { headers: { 'x-user': 'bob' } })
+    assert.equal(bob.status, 402)
+  })
+
+  it('lapses after the period and renews from the C2B confirmation', async () => {
+    const h = createHarness()
+    const c = h.makeClient()
+    const res = await c.fetch(`${ORIGIN}/plan`, { headers: { 'x-user': 'alice' } })
+    const ref = h.receiptOf(res).subscriptionId!
+
+    // Jump past the paid period plus grace.
+    const rec = (await h.store.get(keys.sub(ref))) as SubscriptionRecord
+    await h.store.put(keys.sub(ref), { ...rec, paidThrough: Date.now() - 2 * 24 * 60 * 60 * 1000 })
+    const lapsed = await h.appFetch(`${ORIGIN}/plan`, { headers: { 'x-user': 'alice' } })
+    assert.equal(lapsed.status, 402)
+
+    // Ratiba collects the next instalment; it arrives on the Paybill's C2B confirmation URL.
+    const c2b = (transId: string) =>
+      h.appFetch(`${ORIGIN}/mpesa/callback/c2b/${TOKEN}`, {
+        method: 'POST',
+        body: JSON.stringify({ TransactionType: 'Pay Bill', TransID: transId, TransAmount: '500.00', BusinessShortCode: '174379', BillRefNumber: ref }),
+      })
+    await c2b('SK1RENEW01')
+    const renewed = await h.appFetch(`${ORIGIN}/plan`, { headers: { 'x-user': 'alice' } })
+    assert.equal(renewed.status, 200)
+
+    // A duplicated confirmation does not extend twice.
+    const before = ((await h.store.get(keys.sub(ref))) as SubscriptionRecord).paidThrough
+    await c2b('SK1RENEW01')
+    const after = ((await h.store.get(keys.sub(ref))) as SubscriptionRecord).paidThrough
+    assert.equal(after, before)
+  })
+
+  it('fails cleanly when the customer declines the standing order', async () => {
+    const h = createHarness()
+    h.state.ratibaScenario = 'decline'
+    const c = h.makeClient()
+    await assert.rejects(c.fetch(`${ORIGIN}/plan`, { headers: { 'x-user': 'alice' } }), /payment failed/)
+  })
+
+  it('enforces the subscription spend cap', async () => {
+    const h = createHarness()
+    const c = h.makeClient({ maxSubscriptionAmount: 100 })
+    await assert.rejects(c.fetch(`${ORIGIN}/plan`), /maxSubscriptionAmount/)
+    assert.equal(h.state.standingOrders.length, 0)
+  })
+
+  it('refuses to issue a challenge for a period Ratiba cannot represent', async () => {
+    const h = createHarness()
+    await assert.rejects(
+      h.mppx.mpesa.subscription({ amount: '500', periodCount: '2', periodUnit: 'week' })(new Request(`${ORIGIN}/x`)),
+      /cannot represent/,
+    )
+  })
+})

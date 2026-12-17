@@ -22,5 +22,5 @@ line('── 2. A haulage dispatcher checks the Mombasa–Kisumu route every mor
 const dispatcher = { apiUrl, fetch, phone: '0733444555', agentToken: randomBytes(24).toString('hex') }
 await runFleetAgent(dispatcher)
 line()
-line('── Afternoon: the dispatcher checks again. Daily plan active, so no prompt. ──')
+line('── Afternoon: the dispatcher checks again. Weekly plan active, so no prompt. ──')
 await runFleetAgent(dispatcher)
